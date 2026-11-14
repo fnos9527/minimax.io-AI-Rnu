@@ -94,8 +94,136 @@ def clear_all_blockers(page):
     dismiss_blocking_dialogs(page)
 
 
+PWD_SELECTOR = 'input[type="password"], input[placeholder="Enter your password"]'
+CHECK_SELECTOR = '[role="checkbox"], [role="radio"], input[type="checkbox"], input[type="radio"]'
+
+
+def get_agree_state(page):
+    """读取协议勾选框状态。返回 True / False / None(无法判断)"""
+    return page.evaluate('''(sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        if (el.tagName === 'INPUT' && typeof el.checked === 'boolean') return el.checked;
+        const a = el.getAttribute('aria-checked');
+        if (a !== null) return a === 'true';
+        const d = el.getAttribute('data-state');
+        if (d !== null) return d === 'checked';
+        return null;
+    }''', CHECK_SELECTOR)
+
+
+def tick_agreement(page):
+    """勾选协议：只在未勾选时才点，避免重复点击把勾取消。"""
+    state = get_agree_state(page)
+    if state is True:
+        print("✅ 协议已是勾选状态")
+        return
+
+    # 方案 1：真实点击勾选控件
+    try:
+        page.locator(CHECK_SELECTOR).first.click(force=True, timeout=3000)
+        page.wait_for_timeout(500)
+        if get_agree_state(page) is not False:
+            print("✅ 已点击协议勾选框")
+            return
+    except Exception:
+        pass
+
+    # 方案 2：点击文案左侧圆圈位置
+    try:
+        txt = page.get_by_text("I have read and agree", exact=False).first
+        box = txt.bounding_box()
+        if box:
+            page.mouse.click(box["x"] - 14, box["y"] + box["height"] / 2)
+            page.wait_for_timeout(500)
+            if get_agree_state(page) is not False:
+                print("✅ 已点击协议圆圈位置")
+                return
+    except Exception:
+        pass
+
+    # 方案 3：状态无法判断时，用原来的兜底脚本（之前验证过能勾上）
+    if get_agree_state(page) is None:
+        print("⚠️ 无法判断勾选状态，使用兜底脚本勾选...")
+        page.evaluate('''() => {
+            document.querySelectorAll('[role="checkbox"], [role="radio"]').forEach(el => el.click());
+            const all = document.querySelectorAll('*');
+            for (let el of all) {
+                if (el.textContent && el.textContent.includes('I have read and agree')) {
+                    let childMatch = Array.from(el.children).some(c => c.textContent && c.textContent.includes('I have read and agree'));
+                    if (!childMatch) {
+                        el.click();
+                        if (el.parentElement) el.parentElement.click();
+                        if (el.previousElementSibling) el.previousElementSibling.click();
+                    }
+                }
+            }
+        }''')
+        page.wait_for_timeout(500)
+
+
+def visible_continue(page):
+    """返回当前页面上可见的 Continue 按钮"""
+    btns = page.get_by_role("button", name="Continue", exact=True)
+    for i in range(btns.count()):
+        if btns.nth(i).is_visible():
+            return btns.nth(i)
+    return page.locator('button:has-text("Continue")').first
+
+
+def password_visible(page, timeout):
+    try:
+        page.wait_for_selector(PWD_SELECTOR, state="visible", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def submit_email_until_password(page, email_input):
+    """点 Continue 提交邮箱，直到密码框出现。多种方式依次尝试。"""
+    # 方式 1：真实点击
+    print("🖱️ [方式1] 真实点击 Continue...")
+    try:
+        btn = visible_continue(page)
+        btn.scroll_into_view_if_needed(timeout=3000)
+        btn.hover(timeout=3000)
+        page.wait_for_timeout(300)
+        btn.click(timeout=5000)
+    except Exception as e:
+        print(f"⚠️ 方式1点击异常: {str(e)[:120]}")
+    if password_visible(page, 12000):
+        return True
+    page.screenshot(path="login_after_continue_try1.png")
+
+    # 方式 2：在邮箱框里回车
+    print("🖱️ [方式2] 在邮箱输入框按 Enter...")
+    try:
+        email_input.click()
+        page.keyboard.press("Enter")
+    except Exception as e:
+        print(f"⚠️ 方式2异常: {str(e)[:120]}")
+    if password_visible(page, 12000):
+        return True
+    page.screenshot(path="login_after_continue_try2.png")
+
+    # 方式 3：JS 直接点击 + 补发 submit
+    print("🖱️ [方式3] JS 强制点击 Continue...")
+    page.evaluate('''() => {
+        const b = Array.from(document.querySelectorAll('button')).find(x => x.innerText.trim() === 'Continue');
+        if (b) b.click();
+        const f = document.querySelector('form');
+        if (f && f.requestSubmit) f.requestSubmit();
+    }''')
+    if password_visible(page, 12000):
+        return True
+    page.screenshot(path="login_after_continue_try3.png")
+    return False
+
+
 def do_login(page):
-    """执行一次完整的登录流程（只在第 1 轮调用一次）"""
+    """执行一次完整的登录流程（只在第 1 轮调用一次）
+    流程：输邮箱 -> 勾协议 -> Continue -> 出现密码框 -> 输密码 -> Continue
+    """
     print("🌐 正在访问主页 https://agent.minimax.io/ ...")
     page.goto("https://agent.minimax.io/")
     page.wait_for_timeout(6000)
@@ -113,48 +241,64 @@ def do_login(page):
             print("⏳ 等待跳转至登录页...")
             try:
                 email_input.wait_for(state="visible", timeout=15000)
-            except:
+            except Exception:
                 pass
 
-    if email_input.is_visible():
-        print("🔑 确认进入登录流程，正在输入邮箱...")
-        email_input.fill(EMAIL)
-        page.wait_for_timeout(1000)
-
-        print("✅ 正在尝试勾选协议条款（兜底）...")
-        page.evaluate('''() => {
-            document.querySelectorAll('[role="checkbox"], [role="radio"]').forEach(el => el.click());
-            const all = document.querySelectorAll('*');
-            for (let el of all) {
-                if (el.textContent && el.textContent.includes('I have read and agree')) {
-                    let childMatch = Array.from(el.children).some(c => c.textContent && c.textContent.includes('I have read and agree'));
-                    if (!childMatch) {
-                        el.click();
-                        if(el.parentElement) el.parentElement.click();
-                        if(el.previousElementSibling) el.previousElementSibling.click();
-                    }
-                }
-            }
-        }''')
-        page.wait_for_timeout(500)
-        page.screenshot(path="debug_checkbox.png")
-
-        print("🖱️ 点击 Continue...")
-        page.get_by_role("button", name="Continue", exact=True).click(force=True)
-
-        print("🔑 正在等待并输入密码...")
-        page.wait_for_selector('input[placeholder="Enter your password"]', timeout=15000)
-        page.get_by_placeholder("Enter your password").fill(PASSWORD)
-        page.wait_for_timeout(500)
-
-        print("🖱️ 点击 Continue (登录)...")
-        page.get_by_role("button", name="Continue", exact=True).click(force=True)
-
-        print("⏳ 等待登录完毕并跳回主控制台 (超时设为 30 秒)...")
-        page.wait_for_url("**/agent.minimax.io/**", timeout=30000)
-        print(f"✅ 登录成功！当前 URL: {page.url}")
-    else:
+    if not email_input.is_visible():
         print("✅ 未检测到邮箱输入框，假设当前已是登录状态...")
+        return
+
+    # ---------- 第 1 步：邮箱 + 协议 ----------
+    print("🔑 确认进入登录流程，正在输入邮箱...")
+    email_input.click()
+    email_input.fill("")
+    email_input.press_sequentially(EMAIL, delay=60)  # 模拟真人逐字输入
+    page.wait_for_timeout(800)
+
+    print("✅ 正在勾选协议条款...")
+    tick_agreement(page)
+    page.wait_for_timeout(500)
+    page.screenshot(path="debug_checkbox.png")
+
+    # ---------- 第 2 步：点 Continue，等密码框出现 ----------
+    if not submit_email_until_password(page, email_input):
+        page.screenshot(path="login_no_password_box.png")
+        try:
+            body = page.inner_text("body")[:500].replace("\n", " | ")
+        except Exception:
+            body = "(读取失败)"
+        print(f"📄 当前页面文字: {body}")
+        print(f"🌍 当前 URL: {page.url}")
+        raise Exception("点击 Continue 后始终没有出现密码框（可能被风控/人机验证拦截，请看 login_no_password_box.png）")
+
+    # ---------- 第 3 步：输密码 + 登录 ----------
+    print("🔑 密码框已出现，正在输入密码...")
+    pwd = page.locator(PWD_SELECTOR).first
+    pwd.click()
+    pwd.press_sequentially(PASSWORD, delay=50)
+    page.wait_for_timeout(500)
+
+    print("🖱️ 点击 Continue (登录)...")
+    try:
+        visible_continue(page).click(timeout=5000)
+    except Exception:
+        print("⚠️ 点击失败，改按 Enter 提交密码...")
+        pwd.press("Enter")
+
+    print("⏳ 等待登录完成（密码框消失）...")
+    try:
+        page.wait_for_selector(PWD_SELECTOR, state="hidden", timeout=30000)
+    except Exception:
+        pwd.press("Enter")  # 可能点击没生效，再按一次
+        page.wait_for_selector(PWD_SELECTOR, state="hidden", timeout=20000)
+
+    page.wait_for_timeout(5000)
+    if "agent.minimax.io" not in page.url or "login" in page.url.lower():
+        page.goto("https://agent.minimax.io/")
+        page.wait_for_timeout(6000)
+    clear_all_blockers(page)
+    page.screenshot(path="after_login.png")
+    print(f"✅ 登录成功！当前 URL: {page.url}")
 
 
 def check_panel_loaded(page):
@@ -271,11 +415,13 @@ def click_checkin_and_verify(page, checkin_btn, round_no):
 
 def main():
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
         context = browser.new_context(
             viewport={'width': 1920, 'height': 1080},
+            locale='en-US',
             user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36'
         )
+        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         page = context.new_page()
 
         click_attempted_but_failed = False
