@@ -13,6 +13,10 @@ env:
 jobs:
   checkin:
     runs-on: ubuntu-latest
+    # 删除历史运行记录需要 actions: write 权限
+    permissions:
+      contents: read
+      actions: write
 
     steps:
     - name: Checkout code
@@ -57,7 +61,15 @@ jobs:
         ./sing-box version | head -n 1
 
         echo "🛠️ 根据 NODE_LINK 生成配置..."
-        python "$GITHUB_WORKSPACE/proxy/gen_singbox_config.py" "$PROXY_DIR/config.json" "$PROXY_PORT"
+        GEN_SCRIPT=""
+        for p in "$GITHUB_WORKSPACE/proxy/gen_singbox_config.py" "$GITHUB_WORKSPACE/gen_singbox_config.py"; do
+          if [ -f "$p" ]; then GEN_SCRIPT="$p"; break; fi
+        done
+        if [ -z "$GEN_SCRIPT" ]; then
+          echo "❌ 仓库里找不到 gen_singbox_config.py，请把它上传到仓库根目录或 proxy/ 目录下"
+          exit 1
+        fi
+        python "$GEN_SCRIPT" "$PROXY_DIR/config.json" "$PROXY_PORT"
         ./sing-box check -c config.json
 
         echo "🚀 启动 sing-box..."
@@ -101,6 +113,7 @@ jobs:
 
     - name: Run Checkin Script
       env:
+        MINIMAX_COOKIE: ${{ secrets.MINIMAX_COOKIE }}
         MINIMAX_EMAIL: ${{ secrets.MINIMAX_EMAIL }}
         MINIMAX_PASSWORD: ${{ secrets.MINIMAX_PASSWORD }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -126,3 +139,27 @@ jobs:
         pkill -9 -f sing-box 2>/dev/null || true
         rm -rf "$PROXY_DIR"
         echo "🧹 代理进程与配置已清理"
+
+    # 删除本工作流之前的所有运行记录（连同其截图 artifact），只保留本次运行
+    - name: Delete old workflow runs
+      if: always()
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        CURRENT_RUN_ID="${{ github.run_id }}"
+        WORKFLOW_REF="${{ github.workflow_ref }}"
+        WORKFLOW_FILE="$(basename "${WORKFLOW_REF%%@*}")"
+        echo "🗑️ 清理 $WORKFLOW_FILE 的历史运行记录（保留本次 #$CURRENT_RUN_ID）..."
+        DELETED=0
+        for id in $(gh run list --workflow "$WORKFLOW_FILE" --limit 500 --json databaseId,status \
+                      --jq '.[] | select(.status == "completed") | .databaseId'); do
+          if [ "$id" != "$CURRENT_RUN_ID" ]; then
+            if gh run delete "$id" >/dev/null 2>&1; then
+              DELETED=$((DELETED + 1))
+            else
+              echo "⚠️ 删除运行 $id 失败"
+            fi
+          fi
+        done
+        echo "✅ 已删除 $DELETED 条历史运行记录"
