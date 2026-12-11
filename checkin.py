@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import traceback
 import requests
 from playwright.sync_api import sync_playwright
@@ -9,6 +10,8 @@ PASSWORD = os.environ.get('MINIMAX_PASSWORD')
 TG_BOT_TOKEN = os.environ.get('TG_BOT_TOKEN')
 TG_CHAT_ID = os.environ.get('TG_CHAT_ID')
 PROXY_SERVER = os.environ.get('PROXY_SERVER', '').strip()
+# 可选：浏览器里复制的 Cookie（优先使用，避免账号密码登录被风控拦截）
+COOKIE_RAW = os.environ.get('MINIMAX_COOKIE', '').strip()
 
 MAX_ROUNDS = 3
 POLL_INTERVAL_MS = 5000
@@ -248,7 +251,134 @@ def submit_email_until_password(page, email_input):
     return False
 
 
+def parse_cookie_secret(raw):
+    """
+    解析 MINIMAX_COOKIE，兼容三种格式：
+      1. 浏览器 F12 -> Network -> 请求头里复制的 Cookie 字符串：  a=1; b=2; c=3
+      2. Cookie-Editor 等插件导出的 JSON 数组：  [{"name": "...", "value": "...", "domain": "..."}]
+      3. Playwright 的 storage_state JSON：  {"cookies": [...], "origins": [...]}
+    返回 Playwright add_cookies 能用的列表。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+
+    if raw.startswith("[") or raw.startswith("{"):
+        data = json.loads(raw)
+        items = data.get("cookies", []) if isinstance(data, dict) else data
+        cookies = []
+        for c in items:
+            if not c.get("name"):
+                continue
+            ck = {
+                "name": c["name"],
+                "value": str(c.get("value", "")),
+                "domain": c.get("domain") or ".minimax.io",
+                "path": c.get("path") or "/",
+                "secure": bool(c.get("secure", True)),
+                "httpOnly": bool(c.get("httpOnly", False)),
+            }
+            same_site = str(c.get("sameSite", "")).lower()
+            ck["sameSite"] = {"strict": "Strict", "lax": "Lax", "none": "None",
+                              "no_restriction": "None"}.get(same_site, "Lax")
+            if ck["sameSite"] == "None":
+                ck["secure"] = True
+            cookies.append(fix_host_prefix(ck))
+        return cookies
+
+    # 格式 1：Cookie 请求头字符串
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+    cookies = []
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        cookies.append({
+            "name": name.strip(),
+            "value": value.strip(),
+            "domain": ".minimax.io",  # 覆盖 agent.minimax.io / account.minimax.io
+            "path": "/",
+            "secure": True,
+            "sameSite": "Lax",
+        })
+    return [fix_host_prefix(c) for c in cookies]
+
+
+def fix_host_prefix(c):
+    """__Host- 前缀的 cookie 不允许带 domain，改成绑定 agent.minimax.io 的 url"""
+    if c["name"].startswith("__Host-"):
+        c = dict(c)
+        c.pop("domain", None)
+        c.pop("path", None)
+        c["url"] = "https://agent.minimax.io/"
+        c["secure"] = True
+    return c
+
+
+def is_logged_in(page):
+    """未登录时页面会出现 Sign in 按钮或邮箱输入框"""
+    if page.locator('input[placeholder="Enter your email"]').first.is_visible():
+        return False
+    if "unified-login" in page.url or "account.minimax.io" in page.url:
+        return False
+    for sel in ['text="Sign in"', 'text="Log in"', 'button:has-text("Sign up")']:
+        try:
+            if page.locator(sel).first.is_visible():
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def cookie_login(page):
+    """
+    用 MINIMAX_COOKIE 登录。返回 True 表示登录成功。
+    """
+    cookies = parse_cookie_secret(COOKIE_RAW)
+    if not cookies:
+        print("⚠️ MINIMAX_COOKIE 解析后为空，跳过 cookie 登录")
+        return False
+
+    print(f"🍪 正在注入 {len(cookies)} 个 cookie...")
+    page.context.add_cookies(cookies)
+
+    print("🌐 正在访问主页 https://agent.minimax.io/ ...")
+    page.goto("https://agent.minimax.io/")
+    page.wait_for_timeout(8000)
+    clear_all_blockers(page)
+    page.wait_for_timeout(1000)
+    page.screenshot(path="after_cookie_login.png")
+
+    if is_logged_in(page):
+        print(f"✅ Cookie 登录成功！当前 URL: {page.url}")
+        return True
+
+    print("❌ Cookie 已失效（页面仍显示未登录状态）")
+    return False
+
+
 def do_login(page):
+    """登录入口：优先 cookie，失败再尝试账号密码。"""
+    if COOKIE_RAW:
+        if cookie_login(page):
+            return
+        send_telegram_msg(
+            "⚠️ <b>Minimax Cookie 已失效</b>\n\n"
+            "请在浏览器重新登录 agent.minimax.io，F12 → Network → 复制任意请求的 Cookie，"
+            "更新到 GitHub Secrets 的 <code>MINIMAX_COOKIE</code>。"
+        )
+        if not (EMAIL and PASSWORD):
+            raise Exception("Cookie 已失效，且未配置账号密码，无法登录。请更新 MINIMAX_COOKIE")
+        print("➡️ 尝试改用账号密码登录（可能被网站风控拦截）...")
+    elif not (EMAIL and PASSWORD):
+        raise Exception("未配置 MINIMAX_COOKIE，也未配置 MINIMAX_EMAIL / MINIMAX_PASSWORD")
+
+    do_password_login(page)
+
+
+def do_password_login(page):
     """执行一次完整的登录流程（只在第 1 轮调用一次）
     流程：输邮箱 -> 勾协议 -> Continue -> 出现密码框 -> 输密码 -> Continue
     """
