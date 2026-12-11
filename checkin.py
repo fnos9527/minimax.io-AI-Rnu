@@ -8,6 +8,7 @@ EMAIL = os.environ.get('MINIMAX_EMAIL')
 PASSWORD = os.environ.get('MINIMAX_PASSWORD')
 TG_BOT_TOKEN = os.environ.get('TG_BOT_TOKEN')
 TG_CHAT_ID = os.environ.get('TG_CHAT_ID')
+PROXY_SERVER = os.environ.get('PROXY_SERVER', '').strip()
 
 MAX_ROUNDS = 3
 POLL_INTERVAL_MS = 5000
@@ -179,8 +180,35 @@ def password_visible(page, timeout):
         return False
 
 
+def attach_network_logger(page):
+    """记录点击 Continue 后的接口请求/响应，用于判断是没点到还是被服务端拒绝。"""
+    def on_response(resp):
+        try:
+            req = resp.request
+            if req.resource_type not in ("xhr", "fetch"):
+                return
+            if "minimax" not in resp.url and "recaptcha" not in resp.url:
+                return
+            body = ""
+            try:
+                body = resp.text()[:300].replace("\n", " ")
+            except Exception:
+                pass
+            print(f"🌐 [网络] {req.method} {resp.status} {resp.url[:150]} -> {body}")
+        except Exception:
+            pass
+
+    def on_console(msg):
+        if msg.type in ("error", "warning"):
+            print(f"🧾 [控制台 {msg.type}] {msg.text[:200]}")
+
+    page.on("response", on_response)
+    page.on("console", on_console)
+
+
 def submit_email_until_password(page, email_input):
     """点 Continue 提交邮箱，直到密码框出现。多种方式依次尝试。"""
+    attach_network_logger(page)
     # 方式 1：真实点击
     print("🖱️ [方式1] 真实点击 Continue...")
     try:
@@ -415,7 +443,17 @@ def click_checkin_and_verify(page, checkin_btn, round_no):
 
 def main():
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
+        launch_kwargs = {
+            "headless": True,
+            "args": ['--disable-blink-features=AutomationControlled'],
+        }
+        if PROXY_SERVER:
+            # 由工作流 Setup optional VLESS node 步骤写入，例如 socks5://127.0.0.1:1080
+            launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+            print(f"🧦 浏览器将通过本地代理访问: {PROXY_SERVER}")
+        else:
+            print("🌐 未配置代理，浏览器直接连接")
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(
             viewport={'width': 1920, 'height': 1080},
             locale='en-US',
