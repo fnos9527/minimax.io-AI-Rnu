@@ -5,16 +5,21 @@ on:
     - cron: '0 23 * * *'
   workflow_dispatch:
 
+env:
+  # 本地 SOCKS5 代理端口（仅在配置了 NODE_LINK 时使用）
+  PROXY_PORT: '1080'
+  PROXY_DIR: ${{ github.workspace }}/.proxy_runtime
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
         python-version: '3.10'
 
@@ -22,7 +27,77 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install requests playwright
-        playwright install chromium
+        playwright install --with-deps chromium
+
+    # 可选：如果设置了 NODE_LINK（VLESS 节点链接），就在本机拉起 sing-box，
+    # 监听 socks5://127.0.0.1:1080，让浏览器走自己的节点出口，而不是 GitHub 机房 IP。
+    - name: Setup optional VLESS node
+      env:
+        NODE_LINK: ${{ secrets.NODE_LINK }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "${NODE_LINK:-}" ]; then
+          echo "ℹ️ 未配置 NODE_LINK，跳过代理，浏览器直接使用 GitHub 出口。"
+          exit 0
+        fi
+
+        mkdir -p "$PROXY_DIR"
+        cd "$PROXY_DIR"
+
+        echo "⬇️ 获取 sing-box 最新版本..."
+        VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+          https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+          | python -c "import sys,json; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
+        echo "📦 sing-box 版本: $VERSION"
+        curl -fsSL -o sing-box.tar.gz \
+          "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
+        tar -xzf sing-box.tar.gz --strip-components=1
+        chmod +x sing-box
+        ./sing-box version | head -n 1
+
+        echo "🛠️ 根据 NODE_LINK 生成配置..."
+        python "$GITHUB_WORKSPACE/proxy/gen_singbox_config.py" "$PROXY_DIR/config.json" "$PROXY_PORT"
+        ./sing-box check -c config.json
+
+        echo "🚀 启动 sing-box..."
+        nohup ./sing-box run -c config.json > sing-box.log 2>&1 &
+        echo $! > sing-box.pid
+
+        # 等待本地端口监听
+        for i in $(seq 1 20); do
+          if (echo > /dev/tcp/127.0.0.1/$PROXY_PORT) 2>/dev/null; then
+            echo "✅ 本地 SOCKS5 已监听 127.0.0.1:$PROXY_PORT"
+            break
+          fi
+          if ! kill -0 "$(cat sing-box.pid)" 2>/dev/null; then
+            echo "❌ sing-box 进程已退出："; cat sing-box.log; exit 1
+          fi
+          sleep 1
+        done
+
+        # 连通性测试：确认真的是从节点出去的
+        echo "🔎 测试代理连通性..."
+        OK=0
+        for i in 1 2 3; do
+          if TRACE=$(curl -fsS --max-time 15 --socks5-hostname "127.0.0.1:$PROXY_PORT" \
+                https://www.cloudflare.com/cdn-cgi/trace); then
+            OK=1; break
+          fi
+          echo "⚠️ 第 $i 次测试失败，重试..."; sleep 3
+        done
+        if [ "$OK" != "1" ]; then
+          echo "❌ 代理不可用，为避免使用 GitHub 出口触发风控，终止运行。sing-box 日志："
+          cat sing-box.log
+          exit 1
+        fi
+        EXIT_IP=$(echo "$TRACE" | grep '^ip=' | cut -d= -f2)
+        EXIT_LOC=$(echo "$TRACE" | grep '^loc=' | cut -d= -f2)
+        echo "::add-mask::$EXIT_IP"
+        echo "🌍 代理出口地区: $EXIT_LOC（IP 已隐藏）"
+
+        # 告诉 checkin.py 使用本地代理
+        echo "PROXY_SERVER=socks5://127.0.0.1:$PROXY_PORT" >> "$GITHUB_ENV"
 
     - name: Run Checkin Script
       env:
@@ -32,10 +107,22 @@ jobs:
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       run: python checkin.py
 
-    # 新增这一步：无论成功还是失败，都会把脚本运行中拍的截图传上来
+    # 无论成功还是失败，都会把脚本运行中拍的截图传上来
     - name: Upload Screenshots
       uses: actions/upload-artifact@v4
       if: always()
       with:
         name: debug-screenshots
         path: "*.png"
+        if-no-files-found: ignore
+
+    # 无论成功失败，强制杀掉 sing-box 并清理配置（配置里含节点信息）
+    - name: Cleanup proxy
+      if: always()
+      run: |
+        if [ -f "$PROXY_DIR/sing-box.pid" ]; then
+          kill -9 "$(cat "$PROXY_DIR/sing-box.pid")" 2>/dev/null || true
+        fi
+        pkill -9 -f sing-box 2>/dev/null || true
+        rm -rf "$PROXY_DIR"
+        echo "🧹 代理进程与配置已清理"
